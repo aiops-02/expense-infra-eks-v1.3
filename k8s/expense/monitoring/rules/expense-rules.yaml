@@ -1,0 +1,326 @@
+# PrometheusRule expense-rules: recording rules, SLOs and alerts of the expense team.
+# Applied by Terraform (k8s-expense.tf).
+#
+# Plain YAML, not a template: {{ $labels.pod }} and {{ $value }} in the annotations are
+# written exactly the way Prometheus/Alertmanager expect them (same as on the VM).
+# Prometheus loads it because of the label release: kps (kps values:
+# ruleSelectorNilUsesHelmValues: true). The Operator's admission webhook rejects
+# invalid PromQL at apply time.
+#
+# Ownership: every alert has the label team: expense, and the Operator adds
+# namespace="expense" to every alert and every selector of this file (enforced namespace
+# label, kps values). The expense AlertmanagerConfig (alertmanagerconfig.yaml.tftpl)
+# delivers them to #expense-alerts. Pod and workload health (OOMKilled, memory near limit,
+# crash loops ...) is NOT here: the platform's generic pod-health rules cover every
+# namespace and send expense's to the expense team (k8s/platform/rules/pod-health.yaml).
+#
+# SLO numbers written out below:
+#   slo:availability:objective 0.995, slo:latency:objective 0.99,
+#   latency threshold le="0.5" (must be one of the backend's histogram buckets:
+#   0.01 ... 0.5, 1, 2, 5).
+#
+# Test: monitoring/tests/expense-rules-test.yml (README, "Tests").
+#
+# Conventions: rate() before sum by(); errors are status_code=~"5..";
+# valid traffic is job="backend", route!~"unmatched|/api/health.*";
+# `or vector(0)` on ratio numerators only; aggregate by job/route/namespace/pod,
+# never by instance (pod IPs change on every restart); every $labels.x used in
+# an alert is in its by() clause. No range longer than [15d] (edge Prometheus
+# keeps 15 days; 30-day SLO, budget and SLA belong in Mimir).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: expense-rules
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: expense
+    app.kubernetes.io/part-of: expense
+    release: kps   # without it Prometheus silently ignores these rules
+spec:
+  groups:
+    - name: backend_recording_rules
+      rules:
+        - record: job_route:http_requests:rate5m
+          expr: sum by (job, route, method, status_code) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+        - record: job:http_errors:ratio_rate5m
+          expr: |
+            (sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[5m])) or (sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m])) * 0))
+            /
+            sum by (job) (rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+        - record: job:http_request_duration_seconds:p99_5m
+          expr: histogram_quantile(0.99, sum by (job, le) (rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*"}[5m])))
+        - record: job:http_request_duration_seconds:p50_5m
+          expr: histogram_quantile(0.50, sum by (job, le) (rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*"}[5m])))
+
+    - name: mysql_recording_rules
+      rules:
+        - record: mysql:connections_used:ratio
+          expr: mysql_global_status_threads_connected / mysql_global_variables_max_connections
+        - record: mysql:queries:rate5m
+          expr: rate(mysql_global_status_questions[5m])
+        - record: mysql:slow_queries:rate5m
+          expr: rate(mysql_global_status_slow_queries[5m])
+
+    - name: blackbox_recording_rules
+      rules:
+        - record: probe:success:avg5m
+          expr: avg by (job, probe) (avg_over_time(probe_success[5m]))
+        - record: probe:ssl_cert_days_left
+          expr: (probe_ssl_earliest_cert_expiry - time()) / 86400
+
+    # ---------------------------------------------------------------
+    # Short windows: used by burn-rate alerts. Evaluated every 30s.
+    # SLI = good / valid. Valid = real API traffic (no unmatched 404s,
+    # no health checks). Bad = 5xx only (4xx is the client's fault).
+    # (VM v1.4 A3, unchanged.)
+    # ---------------------------------------------------------------
+    - name: slo_recording_rules
+      interval: 30s
+      rules:
+        # The targets live in ONE place: these two rules.
+        - record: slo:availability:objective
+          expr: vector(0.995)
+        - record: slo:latency:objective
+          expr: vector(0.99)
+
+        # ---- Availability SLI: share of valid requests that were NOT 5xx
+        - record: sli:availability:ratio_rate5m
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[5m])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+            )
+        - record: sli:availability:ratio_rate30m
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[30m])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[30m]))
+            )
+        - record: sli:availability:ratio_rate1h
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[1h])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[1h]))
+            )
+        - record: sli:availability:ratio_rate6h
+          expr: |
+            1 - (
+              (sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[6h])) or vector(0))
+              /
+              sum(rate(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[6h]))
+            )
+
+        # ---- Latency SLI: share of valid requests answered within the threshold
+        # Needs a bucket with that le (prom-client buckets of the backend have 0.5).
+        - record: sli:latency:ratio_rate5m
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[5m]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[5m]))
+        - record: sli:latency:ratio_rate30m
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[30m]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[30m]))
+        - record: sli:latency:ratio_rate1h
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[1h]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[1h]))
+        - record: sli:latency:ratio_rate6h
+          expr: |
+            sum(rate(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[6h]))
+            /
+            sum(rate(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[6h]))
+
+        # ---- Burn rate = observed error ratio / allowed error ratio
+        # 1 = budget lasts exactly 30 days. 14.4 = gone in ~2 days.
+        - record: slo:availability:burn_rate5m
+          expr: (1 - sli:availability:ratio_rate5m) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate30m
+          expr: (1 - sli:availability:ratio_rate30m) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate1h
+          expr: (1 - sli:availability:ratio_rate1h) / (1 - slo:availability:objective)
+        - record: slo:availability:burn_rate6h
+          expr: (1 - sli:availability:ratio_rate6h) / (1 - slo:availability:objective)
+
+        - record: slo:latency:burn_rate5m
+          expr: (1 - sli:latency:ratio_rate5m) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate30m
+          expr: (1 - sli:latency:ratio_rate30m) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate1h
+          expr: (1 - sli:latency:ratio_rate1h) / (1 - slo:latency:objective)
+        - record: slo:latency:burn_rate6h
+          expr: (1 - sli:latency:ratio_rate6h) / (1 - slo:latency:objective)
+
+    # ---------------------------------------------------------------
+    # 15-day window: the longest window the edge can hold (retention 15d).
+    # 30-day SLO, error budget and SLA live in Mimir, not here.
+    # Heavier queries, so evaluated once a minute. (VM v1.5, unchanged.)
+    # ---------------------------------------------------------------
+    - name: slo_recording_rules_15d
+      interval: 1m
+      rules:
+        - record: sli:availability:requests:increase15d
+          expr: sum(increase(http_requests_total{job="backend", route!~"unmatched|/api/health.*"}[15d]))
+        - record: sli:availability:errors:increase15d
+          expr: sum(increase(http_requests_total{job="backend", route!~"unmatched|/api/health.*", status_code=~"5.."}[15d])) or vector(0)
+        - record: sli:availability:ratio_rate15d
+          expr: 1 - (sli:availability:errors:increase15d / sli:availability:requests:increase15d)
+        - record: slo:availability:burn_rate15d
+          expr: (1 - sli:availability:ratio_rate15d) / (1 - slo:availability:objective)
+        # Share of the 30-day budget spent in the last 15 days (assumes even traffic): burn15d * 15/30
+        - record: slo:availability:budget_spent_15d:ratio
+          expr: slo:availability:burn_rate15d * 0.5
+
+        - record: sli:latency:requests:increase15d
+          expr: sum(increase(http_request_duration_seconds_count{job="backend", route!~"unmatched|/api/health.*"}[15d]))
+        - record: sli:latency:fast:increase15d
+          expr: sum(increase(http_request_duration_seconds_bucket{job="backend", route!~"unmatched|/api/health.*", le="0.5"}[15d]))
+        - record: sli:latency:ratio_rate15d
+          expr: sli:latency:fast:increase15d / sli:latency:requests:increase15d
+        - record: slo:latency:burn_rate15d
+          expr: (1 - sli:latency:ratio_rate15d) / (1 - slo:latency:objective)
+        - record: slo:latency:budget_spent_15d:ratio
+          expr: slo:latency:burn_rate15d * 0.5
+
+    # Multi-window, multi-burn-rate alerts (Google SRE Workbook, ch. 5).
+    # Long window = "is it serious?"  Short window = "is it still happening?"
+    # Both must be true, so the alert fires fast AND resolves fast.
+    - name: slo_alerts
+      rules:
+        - alert: AvailabilitySLOFastBurn
+          expr: slo:availability:burn_rate1h > 14.4 and slo:availability:burn_rate5m > 14.4
+          for: 2m
+          labels:
+            severity: critical
+            team: expense
+            slo: availability
+          annotations:
+            summary: "Availability budget burning {{ $value | humanize }}x (1h window)"
+            description: "Over 14.4x burn on both 1h and 5m windows: about 2% of the 30-day error budget is spent every hour. Users are getting 5xx now."
+
+        - alert: AvailabilitySLOSlowBurn
+          expr: slo:availability:burn_rate6h > 6 and slo:availability:burn_rate30m > 6
+          for: 15m
+          labels:
+            severity: warning
+            team: expense
+            slo: availability
+          annotations:
+            summary: "Availability budget burning {{ $value | humanize }}x (6h window)"
+            description: "Over 6x burn on both 6h and 30m windows: about 5% of the 30-day budget spent in 6 hours. Not an emergency, but fix it today."
+
+        - alert: LatencySLOFastBurn
+          expr: slo:latency:burn_rate1h > 14.4 and slo:latency:burn_rate5m > 14.4
+          for: 2m
+          labels:
+            severity: critical
+            team: expense
+            slo: latency
+          annotations:
+            summary: "Latency budget burning {{ $value | humanize }}x (1h window)"
+            description: "Too many requests slower than 500ms on both 1h and 5m windows (objective: 99% under 500ms)."
+
+        - alert: LatencySLOSlowBurn
+          expr: slo:latency:burn_rate6h > 6 and slo:latency:burn_rate30m > 6
+          for: 15m
+          labels:
+            severity: warning
+            team: expense
+            slo: latency
+          annotations:
+            summary: "Latency budget burning {{ $value | humanize }}x (6h window)"
+            description: "Slow-request share is 6x the allowed rate on both 6h and 30m windows."
+
+        # The edge holds 15 days, so this is the longest-window alert here. The
+        # 30-day "budget exhausted" alert lives in the Mimir ruler.
+        - alert: AvailabilitySLO15dOverBudget
+          expr: slo:availability:burn_rate15d > 1
+          for: 5m
+          labels:
+            severity: warning
+            team: expense
+            slo: availability
+          annotations:
+            summary: "15-day burn rate is {{ $value | humanize }}x: on pace to break the 30-day SLO"
+            description: "Over the last 15 days errors ran above the allowed rate. The 30-day verdict and the remaining budget are on the Mimir dashboard."
+
+    - name: expense_alerts
+      rules:
+        - alert: BackendDown
+          expr: absent(up{job="backend"} == 1)
+          for: 2m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "No backend pod can be scraped (job backend)"
+            description: "Prometheus has not scraped any healthy backend target for 2 minutes. Check `kubectl -n expense get pods -l app.kubernetes.io/name=backend`."
+
+        - alert: BackendHighErrorRate
+          expr: job:http_errors:ratio_rate5m > 0.05
+          for: 5m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail with 5xx"
+            description: "More than 5 % of {{ $labels.job }} requests returned 5xx over the last 5 minutes."
+
+        - alert: BackendHighLatencyP99
+          expr: job:http_request_duration_seconds:p99_5m > 0.5
+          for: 10m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "{{ $labels.job }}: p99 latency is {{ $value | humanizeDuration }}"
+            description: "The 99th percentile of {{ $labels.job }} request duration has been above 0.5 s for 10 minutes."
+
+        # Needs the mysqld-exporter sidecar (k8s/expense/app/mysql.yaml).
+        - alert: MySQLDown
+          expr: mysql_up{job="mysql"} == 0 or absent(mysql_up{job="mysql"})
+          for: 1m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "MySQL is down or its exporter cannot reach it (job {{ $labels.job }})"
+            description: "mysqld-exporter reports mysql_up = 0, or no mysql_up series exists at all. Check `kubectl -n expense logs mysql-0 -c mysql`."
+
+        - alert: MySQLConnectionsHigh
+          expr: mysql:connections_used:ratio > 0.8
+          for: 10m
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "MySQL {{ $labels.namespace }}/{{ $labels.pod }} uses {{ $value | humanizePercentage }} of max_connections"
+            description: "Threads connected are above 80 % of max_connections in {{ $labels.namespace }}/{{ $labels.pod }} for 10 minutes."
+
+        # Needs the nginx-exporter sidecar (k8s/expense/app/frontend.yaml).
+        - alert: NginxDown
+          expr: nginx_up == 0
+          for: 2m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "nginx in {{ $labels.namespace }}/{{ $labels.pod }} is not answering stub_status"
+            description: "The nginx-exporter sidecar in {{ $labels.namespace }}/{{ $labels.pod }} cannot read stub_status for 2 minutes."
+
+        - alert: ProbeFailed
+          expr: probe_success == 0
+          for: 2m
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "Blackbox probe {{ $labels.probe }} fails ({{ $labels.instance }})"
+            description: "Probe {{ $labels.probe }} of job {{ $labels.job }} against {{ $labels.instance }} has failed for 2 minutes."
+
+        - alert: CertExpiringSoon
+          expr: probe:ssl_cert_days_left < 14
+          for: 1h
+          labels: { severity: warning, team: expense }
+          annotations:
+            summary: "Certificate of {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+            description: "The TLS certificate seen by probe {{ $labels.probe }} expires in less than 14 days. ACM should renew it automatically: check the validation record."
+
+        - alert: CertExpiringSoon
+          expr: probe:ssl_cert_days_left < 7
+          for: 1h
+          labels: { severity: critical, team: expense }
+          annotations:
+            summary: "Certificate of {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+            description: "The TLS certificate seen by probe {{ $labels.probe }} expires in less than 7 days."

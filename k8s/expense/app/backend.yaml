@@ -1,0 +1,111 @@
+# Backend: Node.js API, 2 replicas. Connects to MySQL at host "mysql".
+# Applied by Terraform (k8s-expense.tf), after MySQL. Secret mysql-credentials: secrets.yaml.
+#
+# Logging (owned by the app team, since image eks-1.1.0): one JSON object per line on stdout
+# (pino). One line per finished request with level (text), request_id (= nginx's X-Request-ID),
+# route (= the metrics label), res.statusCode, responseTime (ms); a failed request carries its
+# error as err (err.code) in that same line. Health checks and /metrics are not logged.
+
+# Two ports: http (the API, used by nginx) and metrics (Prometheus, separate server).
+# Port NAME "metrics": the ServiceMonitor backend finds it by this name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+spec:
+  selector:
+    app.kubernetes.io/name: backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: metrics
+      port: 9101
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: backend
+    app.kubernetes.io/part-of: expense
+spec:
+  replicas: 2
+  # Selectors are immutable: match on the name label only.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backend
+        app.kubernetes.io/part-of: expense
+    spec:
+      containers:
+        - name: backend
+          image: joindevops/expense-backend:eks-1.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9101
+          env:
+            - name: PORT
+              value: "8080"
+            - name: METRICS_PORT
+              value: "9101"
+            - name: APP_REF          # the deployed ref: expense_backend_build_info, `version` in every log line
+              value: "eks-1.1.0"
+            - name: LOG_LEVEL        # info: no debug lines in the cluster (Alloy drops them anyway)
+              value: "info"
+            - name: DB_HOST          # the headless Service in mysql.yaml
+              value: "mysql"
+            - name: DB_NAME
+              value: "expense"
+            # From Secret mysql-credentials. The backend exits at start if one is
+            # missing, or if JWT_SECRET is shorter than 32 characters.
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_PASSWORD
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_USER
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: JWT_SECRET
+          # Readiness: 200 only if MySQL answers SELECT 1 within 1 s. Not Ready =
+          # removed from the Service, so nginx never sends traffic to a pod without a DB.
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          # Liveness: no DB call, so a MySQL outage never restarts the backend pods.
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

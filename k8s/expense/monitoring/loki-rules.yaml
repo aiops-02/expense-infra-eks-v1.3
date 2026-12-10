@@ -1,0 +1,81 @@
+# The expense team's LOG alerts: LogQL rules, evaluated every minute by Loki's ruler, sent to the
+# same Alertmanager as the Prometheus alerts. Applied by Terraform (k8s-expense.tf).
+#
+# How Loki finds them: a ConfigMap labelled loki_rule: "1", in any namespace. Loki's rules sidecar
+# copies each key into /rules/fake/ (tenant "fake": Loki runs tenantless). It lives here, in the
+# team's own namespace, next to the team's other monitoring objects.
+#
+# IMPORTANT: the Prometheus Operator's namespace enforcement (kps values) does NOT apply to Loki
+# rules. Nothing adds namespace="expense" for us: every alert below carries `team` and `namespace`
+# itself, or it would not reach #expense-alerts (the expense AlertmanagerConfig matches on
+# namespace="expense"; root route 2 stops team alerts at the platform).
+#
+# Annotation `logql`: the query to paste into Grafana -> Explore -> Loki. The expense Slack
+# message prints it.
+#
+# What the logs really look like (monitoring/versions.md):
+#   backend  JSON since image eks-1.1.0 (pino): one line per request, "level" as text,
+#            request_id, route, res.statusCode, responseTime; a failed request carries err.code in
+#            that same line (no separate error line). `| json` flattens nested keys with "_":
+#            err.code -> err_code, res.statusCode -> res_statusCode, req.method -> req_method.
+#            No probe log.
+#   frontend nginx JSON access log (k8s/expense/app/frontend.yaml) + plain-text nginx error log
+#
+# Check: scripts/check.sh (lokitool rules lint/check); after deploy: the Loki ruler API
+#   kubectl -n monitoring port-forward svc/loki 3100 && curl -s localhost:3100/loki/api/v1/rules
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: expense-loki-rules
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: expense-loki-rules
+    app.kubernetes.io/part-of: expense
+    loki_rule: "1" # the Loki rules sidecar loads every ConfigMap with this label
+data:
+  expense-logs.yaml: |
+    groups:
+      - name: expense_logs
+        rules:
+          # level="error" is structured metadata: Alloy (k8s/platform/alloy/config.alloy) copies the
+          # JSON field "level" next to each line, so this needs no `| json`. The backend writes
+          # level error for every request that ends in a 5xx: one line per failed request.
+          # More than 10 in 5 minutes = something is broken for users.
+          - alert: BackendErrorLogsHigh
+            expr: |
+              sum(count_over_time({namespace="expense", container="backend"} | level="error" [5m])) > 10
+            for: 2m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "Backend logged {{ $value }} errors in 5 minutes"
+              description: "Requests that ended in a 5xx. `err_code` says why (ENOTFOUND / ECONNREFUSED = database, ER_... = SQL); `route` says where. By route: sum by (route) (count_over_time({namespace=\"expense\", container=\"backend\"} | json | level=\"error\" [5m]))"
+              logql: '{namespace="expense", container="backend"} | level="error"'
+
+          # The backend's requests fail to reach MySQL, read from the JSON field err.code (err_code
+          # after `| json`). With MySQL scaled to 0 the headless Service has no address, so the
+          # error is ENOTFOUND (DNS), not ECONNREFUSED; a dying pod gives ECONNREFUSED, a broken
+          # pooled connection PROTOCOL_CONNECTION_LOST.
+          # Only REQUESTS log: within ~30 s the backend's readiness probe (which never logs) takes the
+          # pods out of the Service and the errors stop, so the 2-minute window keeps the alert up.
+          - alert: BackendCannotReachMySQL
+            expr: |
+              sum(count_over_time({namespace="expense", container="backend"} | json | err_code=~"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST" [2m])) > 0
+            for: 1m
+            labels: { severity: critical, team: expense, namespace: expense }
+            annotations:
+              summary: "Backend requests fail to reach MySQL"
+              description: "{{ $value }} backend requests in 2 minutes failed with a connection error to MySQL. Check the database: `kubectl -n expense get pods -l app.kubernetes.io/name=mysql`, alert MySQLDown."
+              logql: '{namespace="expense", container="backend"} | json | err_code=~"ENOTFOUND|ECONNREFUSED|ETIMEDOUT|PROTOCOL_CONNECTION_LOST"'
+
+          # Real 5xx answers from nginx, read from the JSON field `status` (a number).
+          # __error__="" drops the lines `| json` can't parse: the plain-text nginx error log in the
+          # same stream.
+          - alert: FrontendServing5xx
+            expr: |
+              sum(count_over_time({namespace="expense", container="frontend"} | json | __error__="" | status >= 500 [5m])) > 20
+            for: 2m
+            labels: { severity: warning, team: expense, namespace: expense }
+            annotations:
+              summary: "Frontend answered {{ $value }} requests with 5xx in 5 minutes"
+              description: "nginx returned 5xx: 502/504 = the backend is unreachable or too slow (`upstream_status` in the line), 500 = the backend's own error. Compare with BackendErrorLogsHigh."
+              logql: '{namespace="expense", container="frontend"} | json | __error__="" | status >= 500'

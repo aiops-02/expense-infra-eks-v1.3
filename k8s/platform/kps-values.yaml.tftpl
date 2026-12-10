@@ -1,0 +1,311 @@
+# kube-prometheus-stack values (release kps, namespace monitoring). Owned by the platform team.
+# Applied by Terraform: helm_release.kps = templatefile(this file) (terraform/k8s-platform.tf).
+# Chart version: var.kps_chart_version. Every key below was checked against the
+# values.yaml / templates of the pinned chart (monitoring/versions.md).
+#
+# Template variables (from terraform.tfvars): domain, alert_email_from, alert_email_platform.
+# Any other dollar-brace in this file must be written with a double dollar (Terraform templatefile).
+# No secrets and no ARNs here: Slack webhook and Gmail app password are files from
+# Secret alertmanager-secrets (Terraform, from terraform.tfvars).
+
+fullnameOverride: kps
+
+crds:
+  enabled: true # installed on first install only; Helm never upgrades CRDs
+
+# ---- EKS: AWS runs the control plane, so these targets would be permanently down
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false # kube-proxy binds its metrics to 127.0.0.1 on EKS
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeProxy: false
+    # Replaced by our faster, team-aware pod-health rules (k8s/platform/rules/pod-health.yaml).
+    # kps's versions wait 15 minutes (KubeContainerWaiting: 1 hour). Every other group stays.
+    kubernetesApps: false
+  # Every kps default alert belongs to the platform team. An alert from a team's namespace
+  # (e.g. KubePersistentVolumeFillingUp in expense) also reaches that team through its
+  # AlertmanagerConfig, which matches on namespace.
+  additionalRuleLabels:
+    team: platform
+
+# ---- Kept components (cAdvisor comes through the kubelet ServiceMonitor, /metrics/cadvisor)
+kubelet:
+  enabled: true
+  serviceMonitor:
+    cAdvisor: true
+coreDns:
+  enabled: true
+kubeApiServer:
+  enabled: true
+kubeStateMetrics:
+  enabled: true
+nodeExporter:
+  enabled: true
+
+kube-state-metrics:
+  # Namespace label `team` -> kube_namespace_labels{label_team="..."}: who owns a namespace.
+  metricLabelsAllowlist:
+    - namespaces=[team]
+  resources:
+    requests: { cpu: 20m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+prometheus-node-exporter:
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { memory: 128Mi }
+
+# ---- Operator
+prometheusOperator:
+  admissionWebhooks:
+    enabled: true # invalid PrometheusRules / AlertmanagerConfigs are rejected at apply time
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+# ---- Prometheus
+prometheus:
+  prometheusSpec:
+    # Links in alerts and the UI (ALB host, admin_cidrs only).
+    externalUrl: https://prometheus.${domain}
+
+    scrapeInterval: 15s # course standard; the chart default is 30s
+    evaluationInterval: 15s
+    # Edge rule (same as VM v1.5): no rule or dashboard window longer than 15d
+    # on this Prometheus. 30-day SLO, budget and SLA belong in Mimir.
+    retention: 15d
+    retentionSize: 8GB
+    externalLabels:
+      cluster: expense-eks
+      env: lab
+
+    # Default `true` on purpose: ServiceMonitors, PodMonitors, Probes,
+    # ScrapeConfigs and PrometheusRules need the label `release: kps` or they
+    # are silently ignored.
+    serviceMonitorSelectorNilUsesHelmValues: true
+    podMonitorSelectorNilUsesHelmValues: true
+    ruleSelectorNilUsesHelmValues: true
+    probeSelectorNilUsesHelmValues: true
+    scrapeConfigSelectorNilUsesHelmValues: true
+
+    # ... in every namespace: each team keeps its monitoring objects in its own namespace.
+    serviceMonitorNamespaceSelector: {}
+    podMonitorNamespaceSelector: {}
+    ruleNamespaceSelector: {}
+    probeNamespaceSelector: {}
+    scrapeConfigNamespaceSelector: {}
+
+    # A team's objects can only see and label their own namespace: every series scraped by,
+    # and every rule/alert from, an object in namespace X gets namespace="X" (rule
+    # selectors get a namespace="X" matcher). So expense's BackendDown, an absent(...),
+    # still carries namespace="expense" and reaches the expense team.
+    # The platform's own objects (namespace monitoring: kps's kubelet/cAdvisor,
+    # kube-state-metrics and node-exporter monitors, our generic pod-health rules) are
+    # excluded: they keep the real namespace label of each pod.
+    enforcedNamespaceLabel: namespace
+    excludedFromEnforcement:
+      - { namespace: monitoring, resource: servicemonitors }
+      - { namespace: monitoring, resource: podmonitors }
+      - { namespace: monitoring, resource: probes }
+      - { namespace: monitoring, resource: prometheusrules }
+      - { namespace: monitoring, resource: scrapeconfigs }
+
+    # Without this Prometheus uses emptyDir and loses all data on a pod restart.
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: gp3
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi
+    # terraform destroy: the PVC (and its EBS volume) goes with the StatefulSet.
+    persistentVolumeClaimRetentionPolicy:
+      whenDeleted: Delete
+      whenScaled: Retain
+
+    resources:
+      requests: { cpu: 200m, memory: 512Mi }
+      limits: { memory: 1500Mi }
+
+    # Blackbox jobs: ScrapeConfig blackbox-public / blackbox-internal, owned by the expense
+    # team (k8s/expense/monitoring/scrapeconfigs.yaml.tftpl). No additionalScrapeConfigsSecret.
+
+# ---- Alertmanager
+alertmanager:
+  alertmanagerSpec:
+    externalUrl: https://alertmanager.${domain}
+    # Secret alertmanager-secrets (keys slack-webhook-url, smtp-password), created by
+    # Terraform from terraform.tfvars, mounted at /etc/alertmanager/secrets/alertmanager-secrets/.
+    secrets:
+      - alertmanager-secrets
+
+    # Team routing: each team declares its receiver in its own namespace with an
+    # AlertmanagerConfig labelled release: kps (expense: k8s/expense/monitoring/alertmanagerconfig.yaml.tftpl).
+    # The Operator puts each team's route in front of the routes below, with a
+    # namespace="<team namespace>" matcher (OnNamespace) and continue: true.
+    alertmanagerConfigSelector:
+      matchLabels:
+        release: kps
+    alertmanagerConfigNamespaceSelector: {}
+    alertmanagerConfigMatcherStrategy:
+      type: OnNamespace
+
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: gp3
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+    persistentVolumeClaimRetentionPolicy:
+      whenDeleted: Delete
+      whenScaled: Retain
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 128Mi }
+
+  # Root config: owned by the platform team. It never lists a team's channel.
+  config:
+    route:
+      receiver: platform
+      group_by: [alertname, namespace, cluster]
+      group_wait: 30s
+      group_interval: 2m # lab: quick follow-ups during drills
+      repeat_interval: 4h
+      routes:
+        # Watchdog always fires (dead-man's switch); InfoInhibitor only feeds inhibition.
+        - matchers: ['alertname =~ "Watchdog|InfoInhibitor"']
+          receiver: "null"
+        # Team-owned alerts are delivered by the team's AlertmanagerConfig: stop here, don't page the platform.
+        # Unowned namespaces have no team label and fall through to the platform.
+        # Known risk: an alert with a team label whose team has NO AlertmanagerConfig is dropped here.
+        - matchers: ['team =~ ".+"', 'team != "platform"']
+          receiver: "null"
+        # Cluster-wide events: information for every team -> [INCIDENT] in #platform-alerts + platform e-mail.
+        - matchers: ['alertname =~ "NodeNotReady|ClusterWideImpact|KubeAPIDown|KubeAPIErrorBudgetBurn|KubeletDown|CoreDNSDown"']
+          receiver: platform-incident
+        - matchers: ['severity = "critical"']
+          receiver: platform-critical
+        # Everything else (platform alerts, unowned namespaces) -> #platform-alerts. Written out
+        # on purpose: once a team route has matched (continue: true), Alertmanager no longer
+        # falls back to the root receiver. Without this, a platform alert from a team's
+        # namespace (e.g. KubePersistentVolumeFillingUp in expense) would reach only the team.
+        - receiver: platform
+    receivers:
+      - name: "null"
+      - name: platform
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/alertmanager-secrets/slack-webhook-url
+            channel: "#platform-alerts"
+            send_resolved: true
+            title: '[{{ .Status | toUpper }}] [platform] {{ .CommonLabels.alertname }}{{ if .CommonLabels.namespace }} ({{ .CommonLabels.namespace }}){{ end }}'
+            text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ .Annotations.description }}{{ "\n" }}{{ if .Labels.namespace }}namespace: {{ .Labels.namespace }}  {{ end }}{{ if .Labels.node }}node: {{ .Labels.node }}{{ end }}{{ "\n\n" }}{{ end }}'
+      - name: platform-critical
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/alertmanager-secrets/slack-webhook-url
+            channel: "#platform-alerts"
+            send_resolved: true
+            title: '[{{ .Status | toUpper }}] [platform] {{ .CommonLabels.alertname }}{{ if .CommonLabels.namespace }} ({{ .CommonLabels.namespace }}){{ end }}'
+            text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ .Annotations.description }}{{ "\n" }}{{ if .Labels.namespace }}namespace: {{ .Labels.namespace }}  {{ end }}{{ if .Labels.node }}node: {{ .Labels.node }}{{ end }}{{ "\n\n" }}{{ end }}'
+        email_configs:
+          # Sent through Gmail: from = the Gmail account whose app password is smtp-password; it also logs in.
+          - to: ${alert_email_platform}
+            from: ${alert_email_from}
+            smarthost: smtp.gmail.com:587
+            auth_username: ${alert_email_from}
+            auth_password_file: /etc/alertmanager/secrets/alertmanager-secrets/smtp-password
+            send_resolved: true
+      - name: platform-incident
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/alertmanager-secrets/slack-webhook-url
+            channel: "#platform-alerts"
+            send_resolved: true
+            title: '[INCIDENT] [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+            text: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ .Annotations.description }}{{ "\n" }}{{ if .Labels.namespace }}namespace: {{ .Labels.namespace }}  {{ end }}{{ if .Labels.node }}node: {{ .Labels.node }}{{ end }}{{ "\n\n" }}{{ end }}'
+        email_configs:
+          - to: ${alert_email_platform}
+            from: ${alert_email_from}
+            smarthost: smtp.gmail.com:587
+            auth_username: ${alert_email_from}
+            auth_password_file: /etc/alertmanager/secrets/alertmanager-secrets/smtp-password
+            send_resolved: true
+            headers:
+              Subject: '[INCIDENT] [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+    inhibit_rules:
+      - source_matchers: ['severity = "critical"']
+        target_matchers: ['severity = "warning"']
+        equal: [alertname, namespace]
+      # One root cause, one page: a pod that can't start is also NotReady.
+      - source_matchers: ['alertname =~ "PodCrashLooping|PodImagePullFailing|PodContainerConfigError|PodUnschedulable"']
+        target_matchers: ['alertname = "PodNotReady"']
+        equal: [namespace, pod]
+      # A dead node is the cause: silence pod-level noise on that node, in every namespace.
+      # Team Down/SLO alerts are NOT inhibited: the team's customers are affected and the team must know.
+      - source_matchers: ['alertname = "NodeNotReady"']
+        target_matchers: ['alertname =~ "Pod.*|Container.*"']
+        equal: [node]
+
+# ---- Grafana
+grafana:
+  fullnameOverride: grafana
+
+  admin:
+    existingSecret: grafana-admin # k8s/platform/grafana-admin.yaml (keys admin-user, admin-password)
+    userKey: admin-user
+    passwordKey: admin-password
+
+  grafana.ini:
+    server:
+      # correct redirects behind the ALB
+      root_url: https://grafana.${domain}
+    analytics:
+      reporting_enabled: false
+
+  persistence:
+    enabled: false # everything is provisioned from ConfigMaps
+
+  defaultDashboardsEnabled: true # keep the built-in Kubernetes dashboards
+
+  # Loki (terraform/logging.tf): Explore -> Loki, and the log panels ({"type":"loki","uid":"loki"}).
+  # Service loki, port 3100, in this namespace: no gateway, tenantless (no X-Scope-OrgID header).
+  # The chart passes this list through Helm's tpl: no double curly braces in it.
+  additionalDataSources:
+    - name: Loki
+      uid: loki
+      type: loki
+      access: proxy
+      url: http://loki.monitoring.svc:3100
+      jsonData:
+        maxLines: 1000
+
+  sidecar:
+    datasources:
+      # The chart's default Prometheus datasource. Every custom dashboard uses
+      # {"type":"prometheus","uid":"prometheus"}.
+      uid: prometheus
+      isDefaultDatasource: true
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL # platform dashboards in monitoring, team dashboards in the team's namespace
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }

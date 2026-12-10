@@ -1,0 +1,185 @@
+# MySQL: one pod (mysql-0) with its own EBS volume, plus the mysqld-exporter sidecar.
+# Applied by Terraform (k8s-expense.tf), first of the app.  Secrets: secrets.yaml (lab values).
+#
+# Labels on every object: app.kubernetes.io/name (what selectors match on) and
+# app.kubernetes.io/part-of: expense (to list the whole app: kubectl get all -l app.kubernetes.io/part-of=expense).
+
+# Headless Service (clusterIP: None): no virtual IP. "mysql" resolves straight to
+# the pod IP of mysql-0, which is what a StatefulSet needs for a stable DNS name.
+# The backend connects to host "mysql".
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+    # Port NAME "metrics": the ServiceMonitor mysql finds the sidecar by this name.
+    - name: metrics
+      port: 9104
+      targetPort: metrics
+---
+# The MySQL user 'exporter' that the mysqld-exporter sidecar logs in with, created at MySQL INIT
+# (first start of an empty volume), not by a Job: a Job that deletes itself
+# (ttlSecondsAfterFinished) would show up as drift in every terraform plan.
+#
+# Mounted with subPath as ONE file into /docker-entrypoint-initdb.d/: it is added next to
+# the image's own 10-expense.sh (database, app user, schema), which a directory mount would
+# hide. The entrypoint runs the files in name order, so zz-... runs last.
+# 10-expense.sh creates 'exporter'@'127.0.0.1' only if EXPORTER_PASSWORD is set on the mysql
+# container: it is NOT set (below), so this file is the only place the user is made.
+# '%' also covers the sidecar's 127.0.0.1 connection.
+#
+# The password is a lab value and must equal EXPORTER_PASSWORD and password= in
+# secrets.yaml (mysql-credentials, mysql-exporter-cnf). No ' in it.
+# Changing it later needs a new volume: kubectl -n expense delete pvc data-mysql-0 (empty database).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-initdb
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+data:
+  zz-exporter-user.sql: |
+    CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY 'ExpenseExporter@123' WITH MAX_USER_CONNECTIONS 3;
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%';
+---
+# StatefulSet: a fixed pod name (mysql-0) and a PVC per pod (data-mysql-0) that
+# survives pod restarts. Delete the pod and it comes back on the same EBS volume.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: expense
+  labels:
+    app.kubernetes.io/name: mysql
+    app.kubernetes.io/part-of: expense
+spec:
+  serviceName: mysql   # the headless Service above
+  replicas: 1
+  # terraform destroy deletes the StatefulSet: its PVC data-mysql-0 (and the EBS volume) go with it.
+  # Scaling to 0 (drill 08) keeps the data.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Retain
+  # Selectors are immutable: match on the name label only.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mysql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mysql
+        app.kubernetes.io/part-of: expense
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: mysql
+          image: joindevops/expense-mysql:eks-1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mysql
+              containerPort: 3306
+          # Read ONLY on the first start of an empty volume: the image's
+          # /docker-entrypoint-initdb.d/10-expense.sh creates DB expense, the app
+          # user DB_USER/DB_PASSWORD and the schema. Changing them later needs a new PVC.
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: MYSQL_ROOT_PASSWORD
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: DB_PASSWORD
+          # Ready only when the real server answers over TCP: during first-start
+          # initialisation the image runs a socket-only server, so this stays
+          # false until the schema is in place. Password via MYSQL_PWD, not argv.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h 127.0.0.1 -uroot --silent"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            # One file added to the folder (subPath), not a directory mount over it.
+            - name: initdb
+              mountPath: /docker-entrypoint-initdb.d/zz-exporter-user.sql
+              subPath: zz-exporter-user.sql
+              readOnly: true
+
+        # Sidecar: same pod, same network. It logs in as 'exporter' with the
+        # .my.cnf from Secret mysql-exporter-cnf. host=127.0.0.1 there forces TCP
+        # over loopback: "localhost" would make the client look for a unix socket
+        # the sidecar doesn't have. The user is created at init (ConfigMap mysql-initdb).
+        - name: mysqld-exporter
+          image: prom/mysqld-exporter:v0.21.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.my-cnf=/etc/mysqld-exporter/.my.cnf
+          ports:
+            - name: metrics
+              containerPort: 9104
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: exporter-cnf
+              mountPath: /etc/mysqld-exporter
+              readOnly: true
+      volumes:
+        - name: exporter-cnf
+          secret:
+            secretName: mysql-exporter-cnf
+        - name: initdb
+          configMap:
+            name: mysql-initdb
+  # One PVC per pod: data-mysql-0, gp3 (Terraform StorageClass, WaitForFirstConsumer).
+  # Deleted with the StatefulSet (persistentVolumeClaimRetentionPolicy above). By hand:
+  # kubectl -n expense delete pvc data-mysql-0 frees the EBS volume (next start = empty database).
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: mysql
+          app.kubernetes.io/part-of: expense
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 5Gi

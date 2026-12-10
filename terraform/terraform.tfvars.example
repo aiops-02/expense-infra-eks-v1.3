@@ -1,0 +1,46 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is git-ignored.
+# It is the ONLY file a student edits: domain and e-mails reach the cluster through templatefile().
+
+aws_region  = "us-east-1"
+domain_name = "example.com" # existing Route 53 PUBLIC hosted zone
+
+# The IAM user/role you run Terraform as: aws sts get-caller-identity --query Arn
+# (for SSO, use arn:aws:iam::<acct>:role/<role-name>, not the assumed-role ARN)
+admin_principal_arn = "arn:aws:iam::123456789012:user/your-user"
+
+# Who may open Grafana / Prometheus / Alertmanager, reach the public EKS API,
+# and SSH to the workstation. Leave it out: Terraform uses this machine's public
+# IP (/32, from checkip.amazonaws.com). Set it only for a fixed list (1-4 entries):
+# admin_cidrs = ["203.0.113.10/32"]
+
+# Workstation expense-ws: the JoinDevOps practice AMI (ec2-user, password login) is
+# found by data.aws_ami.workstation with these defaults; override only for another AMI.
+# workstation_ami_name  = "Redhat-9-DevOps-Practice*"
+# workstation_ami_owner = "973714476881"
+# workstation_user     = "ec2-user"
+# workstation_key_name = null       # EC2 key pair name if the AMI needs a key
+# enable_workstation   = false      # skip the workstation entirely
+
+# Alerting (the only real secrets; terraform.tfvars is git-ignored).
+# Two channels: #expense-alerts (expense team) and #platform-alerts (platform team).
+# One channel only? Use the same webhook twice: the [expense] / [platform] title prefix still shows the route.
+slack_webhook_expense  = "PASTE-EXPENSE-WEBHOOK-HERE"
+slack_webhook_platform = "PASTE-PLATFORM-WEBHOOK-HERE"
+smtp_password          = "abcdefghijklmnop" # Gmail app password of alert_email_from (16 letters, no spaces)
+alert_email_from       = "your-account@gmail.com" # the Gmail account of the app password (also the SMTP login)
+alert_email_expense    = "expense-team@example.com" # critical expense alerts
+alert_email_platform   = "platform-team@example.com" # critical platform alerts and [INCIDENT]
+
+# Optional overrides
+# additional_admin_principal_arns = ["arn:aws:iam::123456789012:role/other-admin"]
+# node_capacity_type = "ON_DEMAND" # SPOT nodes can be reclaimed mid-class
+# node_count         = 2
+# vpc_cidr           = "10.20.0.0/16"
+# kps_chart_version      = "94.5.0"
+# blackbox_chart_version = "12.1.0"
+# hostnames = { app = "expense", grafana = "grafana", prometheus = "prometheus", alertmanager = "alertmanager" }
+
+# Logs (Loki + Alloy): nothing to set. Optional:
+# loki_retention_hours   = 168   # whole days; the bucket also expires objects after 30 days
+# enable_alb_access_logs = true  # the ALB's own access logs into an S3 bucket (shown, not shipped)
+# repo_url               = "<clone URL of this repo>" # printed in the drills output
